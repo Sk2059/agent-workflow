@@ -54,4 +54,8 @@ and coordinate multi-step business operations.
         if key in topic_lower:
             return value.strip()
 
-    return "No exact information found."
+    return(
+        "NO_INFORMATION_FOUND: "
+        "The local knowledge base does not contain information "
+        "about this topic."
+        )

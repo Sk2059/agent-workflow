@@ -1,154 +1,307 @@
+import json
+import os
+
+from dotenv import load_dotenv
+from openai import OpenAI
+
 from tools import research_tool
 
-def log_step(step_name: str, content: str) -> None:
+# Configuration
+
+load_dotenv()
+
+api_key = os.getenv("OPENROUTER_API_KEY")
+
+if not api_key:
+    raise ValueError("OPENROUTER_API_KEY is not configured.")
+
+
+client = OpenAI(
+    api_key=api_key,
+    base_url="https://openrouter.ai/api/v1",
+)
+
+# Agent Configuration
+
+MODEL = "openrouter/free"
+
+SYSTEM_PROMPT = """
+You are an AI Research Assistant.
+
+Your job is to answer research questions using the available
+research tool.
+
+IMPORTANT RULES:
+
+1. When a user asks about a factual research topic, use the
+   research_tool before answering.
+
+2. The research_tool is the authoritative information source
+   for this agent.
+
+3. If the research_tool returns useful information, base your
+   answer on that information.
+
+4. If the research_tool returns:
+   "No exact information found."
+   DO NOT use your own pretrained knowledge to answer the topic.
+
+5. When no information is found, clearly tell the user that
+   the local knowledge base does not contain information about
+   the requested topic.
+
+6. Never pretend that you searched the internet.
+
+7. Never invent information from the research tool.
+
+8. Be concise, clear, and honest about limitations.
+"""
+
+# Tool Definition
+
+
+tools = [
+    {
+        "type": "function",
+        "function": {
+            "name": "research_tool",
+            "description": (
+                "Retrieve information about a research topic "
+                "from the local knowledge base."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "topic": {
+                        "type": "string",
+                        "description": (
+                            "The research topic the user wants "
+                            "information about."
+                        ),
+                    }
+                },
+                "required": ["topic"],
+            },
+        },
+    }
+]
+
+
+# Logging
+
+
+def log_step(step_name: str, content) -> None:
     print(f"\n--- {step_name} ---")
     print(content)
 
-    
-def think(user_topic:str) -> str:
-    """Determine what the agent needs to do."""
+# Tool Execution
+
+
+def execute_tool(tool_name: str, arguments: dict) -> str:
+    """
+    Execute the tool requested by the LLM.
+    """
+
+    if tool_name == "research_tool":
+        topic = arguments.get("topic")
+
+        if not topic:
+            return "Error: topic argument is required."
+
+        return research_tool(topic)
+
+    return f"Error: Unknown tool '{tool_name}'."
+
+
+# LLM Request
+
+
+def call_llm(messages):
+    """
+    Send the current conversation to the LLM.
+    """
+
+    return client.chat.completions.create(
+        model=MODEL,
+        messages=messages,
+        tools=tools,
+    )
+
+
+# Agent Loop
+
+
+def run_agent(user_input: str) -> str:
+    """
+    Run the LLM-powered agent.
+
+    Flow:
+
+    User
+       ↓
+    LLM
+       ↓
+    Tool Call?
+      / \
+    Yes  No
+     ↓    ↓
+    Tool  Final Answer
+     ↓
+    Tool Result
+     ↓
+    LLM
+     ↓
+    Final Answer
+    """
+
+    messages = [
+        {
+            "role": "system",
+            "content": SYSTEM_PROMPT,
+        },
+        {
+            "role": "user",
+            "content": user_input,
+        },
+    ]
+
+    max_iterations = 5
+
+    for iteration in range(max_iterations):
+
+        log_step(
+            "LLM THINKING",
+            f"Agent iteration {iteration + 1}",
+        )
+
+        response = call_llm(messages)
+
+        assistant_message = response.choices[0].message
+
+        
+        # Add the assistant's response to conversation history
+       
+
+        messages.append(
+            {
+                "role": "assistant",
+                "content": assistant_message.content,
+                "tool_calls": (
+                    assistant_message.tool_calls
+                    if assistant_message.tool_calls
+                    else None
+                ),
+            }
+        )
+
+       
+        # Check whether the LLM requested a tool
+        
+
+        if assistant_message.tool_calls:
+
+            log_step(
+                "ACT - TOOL CALL",
+                assistant_message.tool_calls,
+            )
+
+            for tool_call in assistant_message.tool_calls:
+
+                tool_name = tool_call.function.name
+
+                try:
+                    arguments = json.loads(
+                        tool_call.function.arguments
+                    )
+
+                except json.JSONDecodeError:
+                    tool_result = (
+                        "Error: The model provided invalid "
+                        "tool arguments."
+                    )
+
+                    log_step(
+                        "TOOL ERROR",
+                        tool_result,
+                    )
+
+                else:
+                    log_step(
+                        "TOOL ARGUMENTS",
+                        arguments,
+                    )
+
+                    tool_result = execute_tool(
+                        tool_name,
+                        arguments,
+                    )
+
+                    log_step(
+                        "OBSERVE - TOOL RESULT",
+                        tool_result,
+                    )
+
+                
+                # Send tool result back to the LLM
+                
+
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tool_call.id,
+                        "name": tool_name,
+                        "content": tool_result,
+                    }
+                )
+
+            # Continue the agent loop.
+            # The LLM now receives the tool result.
+            continue
+
+        
+        # No tool requested → final answer
+       
+
+        final_answer = assistant_message.content
+
+        log_step(
+            "FINAL RESPONSE",
+            final_answer,
+        )
+
+        return final_answer
 
     return (
-        f"The user wants information about '{user_topic}'. "
-        "I need to gather relevant information, review it, "
-        "and create a structured summary."
+        "The agent reached the maximum number of iterations "
+        "without producing a final response."
     )
 
 
 
-def act(user_topic:str) -> str:
-    """Use the research tool."""
+# Application Entry Point
 
-    tool_result = research_tool(user_topic)
 
-    return tool_result
+def main():
 
-def observe(tool_result:str) -> str:
-    """inspects what the tool returns"""
+    print("=" * 60)
+    print("             LLM-POWERED AI AGENT")
+    print("=" * 60)
 
-    if tool_result == "No exact information found.":
-        return (
-            "The research tool did not find exact information. "
-            "A general response may be required."
-        )
+    user_input = input("\nYou: ").strip()
 
-    return (
-        "The research tool returned relevant information. "
-        "The information can be used to construct the response."
-    )
-
-def respond(
-    user_topic: str,
-    thought: str,
-    tool_result: str,
-    observation: str,
-) -> str:
-
-    if tool_result == "No exact information found.":
-        limitation = (
-            "The local knowledge base does not contain specific "
-            "information about this topic."
-        )
-
-        recommendation = (
-            "Add the topic to the knowledge base or connect the "
-            "agent to a real external information source."
-        )
-
-        use_cases = "A more advanced version could use web search or RAG."
-
-    else:
-        limitation = (
-            "The response is based only on information available "
-            "in the local knowledge base."
-        )
-
-        recommendation = (
-            "Use this basic workflow as a foundation for adding "
-            "real tools and an LLM."
-        )
-
-        use_cases = (
-            "- Research assistance\n"
-            "- Study assistance\n"
-            "- Information retrieval\n"
-            "- Knowledge-base lookup"
-        )
-
-    return f"""
-        # AI Research Assistant
-
-        ## Topic
-
-        {user_topic}
-
-        ## Summary
-
-        {tool_result}
-
-        ## Key Insights
-
-        - The topic is relevant to modern AI workflows.
-        - AI agents can automate multi-step tasks.
-        - Tool usage allows agents to access additional information.
-        - A structured workflow can improve agent performance.
-
-        ## Practical Use Cases
-
-        {use_cases}
-
-        ## Limitations
-
-        {limitation}
-
-        ## Agent Observation
-
-        {observation}
-
-        ## Final Recommendation
-
-        {recommendation}
-        """.strip()
-
-def run_agent():
-
-    print("=" * 50)
-    print("       WEEK 1 — AI RESEARCH ASSISTANT")
-    print("=" * 50)
-
-    user_topic = input("\nEnter a topic to research: ").strip()
-
-    if not user_topic:
-        print("Please enter a valid topic.")
+    if not user_input:
+        print("Please enter a valid request.")
         return
 
     try:
-        # THINK
-        thought = think(user_topic)
-        log_step("THINK", thought)
 
-        # ACT
-        tool_result = act(user_topic)
-        log_step("ACT - TOOL RESULT", tool_result)
-
-        # OBSERVE
-        observation = observe(tool_result)
-        log_step("OBSERVE", observation)
-
-        # RESPOND
-        final_response = respond(
-            user_topic,
-            thought,
-            tool_result,
-            observation,
-        )
-
-        log_step("FINAL RESPONSE", final_response)
+        run_agent(user_input)
 
     except Exception as error:
+
         print("\nAgent error occurred.")
         print(f"Error: {error}")
 
-if __name__ == "__main__":
-    run_agent()
 
+if __name__ == "__main__":
+    main()
